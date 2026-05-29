@@ -1,0 +1,84 @@
+#!/bin/bash
+#===============================================================================
+# Claude Code 轮次耗时统计 Hook
+#
+# 功能：自动统计从「提交提示词」到「任务完成」的每轮总耗时
+#
+# 事件绑定：
+#   UserPromptSubmit → 记录本轮开始时间（按 session_id 隔离）
+#   Stop              → 计算并显示本轮任务总耗时
+#
+# 数据存储：
+#   .claude/timer/<session_id>.start → 开始时间戳
+#
+# 安装方法：将本脚本放入 .claude/hooks/，并在 settings.json 中注册
+#===============================================================================
+
+set -euo pipefail
+
+# 先用 bash 读取 stdin 保存为环境变量，避免 heredoc 覆盖 stdin
+export HOOK_INPUT
+HOOK_INPUT=$(cat)
+
+exec python3 << 'PYEOF'
+import os, sys, json, time
+
+project_dir = os.environ.get("CLAUDE_PROJECT_DIR", "")
+if not project_dir:
+    print("{}")
+    sys.exit(0)
+
+timer_dir = os.path.join(project_dir, ".claude", "timer")
+os.makedirs(timer_dir, exist_ok=True)
+
+# 从环境变量读取 hook 输入数据
+raw = os.environ.get("HOOK_INPUT", "")
+try:
+    hook_data = json.loads(raw) if raw.strip() else {}
+except Exception:
+    hook_data = {}
+
+hook_event = hook_data.get("hook_event_name", "")
+session_id = hook_data.get("session_id", "")
+
+if not session_id:
+    print("{}")
+    sys.exit(0)
+
+# ============================================================================
+# UserPromptSubmit: 记录开始时间
+# ============================================================================
+if hook_event == "UserPromptSubmit":
+    start_file = os.path.join(timer_dir, "{}.start".format(session_id))
+    with open(start_file, "w") as f:
+        f.write(str(time.time()))
+    print("{}")
+
+# ============================================================================
+# Stop: 任务结束，计算并显示耗时
+# ============================================================================
+elif hook_event == "Stop":
+    start_file = os.path.join(timer_dir, "{}.start".format(session_id))
+    if os.path.isfile(start_file):
+        with open(start_file) as f:
+            start_ts = float(f.read().strip())
+        elapsed = time.time() - start_ts
+        os.remove(start_file)
+
+        if elapsed >= 60:
+            minutes = int(elapsed // 60)
+            seconds = elapsed % 60
+            msg = "本轮任务总耗时：{}分{:.2f}秒（从提示词提交到主任务完成）".format(minutes, seconds)
+        else:
+            msg = "本轮任务总耗时：{:.2f}秒（从提示词提交到主任务完成）".format(elapsed)
+
+        print(json.dumps({"systemMessage": msg}))
+    else:
+        print("{}")
+
+# ============================================================================
+# 其他事件：不处理
+# ============================================================================
+else:
+    print("{}")
+PYEOF
